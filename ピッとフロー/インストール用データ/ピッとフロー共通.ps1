@@ -67,6 +67,6 @@ function Stop-AppMonitor {
 function Start-AppMonitor {
  $dir=Get-AppPath; $script=Join-Path $dir 'ピッとフロー監視.ps1'
  if(Test-Path -LiteralPath $script){
-  Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script) -WorkingDirectory $dir -WindowStyle Hidden
+  Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList ('-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script) -WorkingDirectory $dir -WindowStyle Hidden
  }
 }

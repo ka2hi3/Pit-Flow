@@ -1,13 +1,14 @@
 ﻿param(
  [string]$DetectedUid,
- [switch]$FromMonitor
+ [switch]$FromMonitor,
+ [switch]$FromTray
 )
 Add-Type -AssemblyName System.Windows.Forms
 $base=Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $base 'ピッとフロー共通.ps1')
 $ctx=[IntPtr]::Zero
 try {
- if(!$FromMonitor){Stop-AppMonitor; Write-AppLog '手動登録のため監視停止'}
+ if(!$FromMonitor -and !$FromTray){Stop-AppMonitor; Write-AppLog '手動登録のため監視停止'}
  $uid=$DetectedUid
  if(!$uid){
   [Windows.Forms.MessageBox]::Show('登録するカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
@@ -43,5 +44,5 @@ try {
  [Windows.Forms.MessageBox]::Show($_.Exception.Message,'ピッとフロー',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)|Out-Null
 } finally {
  if($ctx-ne[IntPtr]::Zero){[void][PitFlowPcsc.Native]::SCardReleaseContext($ctx)}
- if(!$FromMonitor){Start-AppMonitor; Write-AppLog '手動登録後に監視再開'}
+ if(!$FromMonitor -and !$FromTray){Start-AppMonitor; Write-AppLog '手動登録後に監視再開'}
 }

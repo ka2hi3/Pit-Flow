@@ -1,4 +1,4 @@
-@echo off
+ï»¿@echo off
 setlocal
-powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('ƒJ[ƒh‚ğ“Ç‚İæ‚è‚Ü‚µ‚½BUID: %~1','ƒsƒb‚Æƒtƒ[ “®ìŠm”F')"
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('ã‚«ãƒ¼ãƒ‰ã‚’èª­ã¿å–ã‚Šã¾ã—ãŸã€‚UID: %~1','ãƒ”ãƒƒã¨ãƒ•ãƒ­ãƒ¼ å‹•ä½œç¢ºèª')"
 endlocal
