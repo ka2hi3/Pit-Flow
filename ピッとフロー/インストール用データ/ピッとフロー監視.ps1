@@ -3,6 +3,56 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $base=Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $base 'ピッとフロー共通.ps1')
+if (-not ('PitFlowWindow.Native' -as [type])) {
+ Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace PitFlowWindow {
+ public static class Native {
+  [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+ }
+}
+'@
+}
+$consoleHandle=[PitFlowWindow.Native]::GetConsoleWindow()
+if($consoleHandle -ne [IntPtr]::Zero){[void][PitFlowWindow.Native]::ShowWindow($consoleHandle,0)}
+# PC/SC reader presence is independent of UID/APDU read success.
+if (-not ('PitFlowPresence.Native' -as [type])) {
+ Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace PitFlowPresence {
+ public static class Native {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct ReaderState {
+   [MarshalAs(UnmanagedType.LPWStr)] public string szReader;
+   public IntPtr pvUserData;
+   public uint dwCurrentState;
+   public uint dwEventState;
+   public uint cbAtr;
+   [MarshalAs(UnmanagedType.ByValArray, SizeConst=36)] public byte[] rgbAtr;
+  }
+  [DllImport("winscard.dll", EntryPoint="SCardGetStatusChangeW", CharSet=CharSet.Unicode, ExactSpelling=true)]
+  public static extern int SCardGetStatusChange(IntPtr context, uint timeout, [In, Out] ReaderState[] states, uint count);
+ }
+}
+'@
+}
+function Test-CardPhysicallyAbsent([IntPtr]$Context,[string]$Reader) {
+ $state=New-Object PitFlowPresence.Native+ReaderState
+ $state.szReader=$Reader
+ $state.pvUserData=[IntPtr]::Zero
+ $state.dwCurrentState=0 # SCARD_STATE_UNAWARE: request current state
+ $state.rgbAtr=New-Object byte[] 36
+ $states=[PitFlowPresence.Native+ReaderState[]]@($state)
+ $rc=[PitFlowPresence.Native]::SCardGetStatusChange($Context,0,$states,1)
+ if($rc -ne 0){throw ('カード状態取得失敗: 0x{0:X8}' -f ([uint32]$rc))}
+ $flags=$states[0].dwEventState
+ # 0x10=SCARD_STATE_EMPTY; 0x20=SCARD_STATE_PRESENT
+ # Unsupported/unknown/unavailable states must never be treated as removed.
+ return ((($flags -band 0x10) -ne 0) -and (($flags -band 0x20) -eq 0) -and (($flags -band 0x000C) -eq 0))
+}
 $mutex=New-Object Threading.Mutex($false,'Local\PitFlow_Monitor')
 $owned=$false
 $script:ctx=[IntPtr]::Zero
@@ -11,6 +61,8 @@ $script:registrationProcess=$null
 $script:tray=$null
 $script:timer=$null
 $script:icon=$null
+$script:historyMode='Normal'
+$script:releaseMisses=0
 try {
  $owned=$mutex.WaitOne(0,$false)
  if(!$owned){exit}
@@ -27,6 +79,9 @@ try {
  $edit=$menu.Items.Add('登録リスト編集 (CSV)')
  $manual=$menu.Items.Add('マニュアル起動')
  [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+ $historyCopy=$menu.Items.Add('カード履歴のコピー')
+ $historyClear=$menu.Items.Add('カード履歴のクリア')
+ [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
  $quit=$menu.Items.Add('終了')
  $script:tray.ContextMenuStrip=$menu
  $script:tray.Visible=$true
@@ -37,10 +92,17 @@ try {
  $script:launchRegistration={
   try {
    if($script:registrationProcess -and -not $script:registrationProcess.HasExited){return}
+   if($script:historyMode -ne 'Normal'){return}
+   $script:historyMode='Register'
+   & $script:setState 'カード登録中'
    $reg=Join-Path $base 'カード登録.ps1'
    $args='-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -FromTray' -f $reg
-   $script:registrationProcess=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $args -WorkingDirectory $base -PassThru
-  } catch { Write-AppLog ('カード登録起動失敗: '+$_.Exception.Message) 'ERROR' }
+   $script:registrationProcess=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $args -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  } catch {
+   Write-AppLog ('カード登録起動失敗: '+$_.Exception.Message) 'ERROR'
+   $script:historyMode='WaitRelease';$script:releaseMisses=0
+   & $script:setState 'カード取外し待機'
+  }
  }
  $register.add_Click($script:launchRegistration)
  $edit.add_Click({
@@ -50,6 +112,34 @@ try {
  $manual.add_Click({
   try { Start-Process -FilePath (Join-Path $base 'ピッとフロー マニュアル.html') }
   catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'マニュアル起動')|Out-Null }
+ })
+ $historyCopy.add_Click({
+  if($script:historyMode -ne 'Normal'){return}
+  $script:historyMode='CopyPrompt'
+  & $script:setState 'カード履歴コピー案内中'
+  try {
+   [Windows.Forms.MessageBox]::Show('履歴を読み取るカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
+   $script:last=$null;$script:historyMode='Copy'
+   & $script:setState 'カード履歴コピー待機'
+  } catch {
+   Write-AppLog ('カード履歴コピー案内失敗: '+$_.Exception.Message) 'ERROR'
+   $script:historyMode='WaitRelease';$script:releaseMisses=0
+   & $script:setState 'カード取外し待機'
+  }
+ })
+ $historyClear.add_Click({
+  if($script:historyMode -ne 'Normal'){return}
+  $script:historyMode='ClearPrompt'
+  & $script:setState 'カード履歴クリア案内中'
+  try {
+   [Windows.Forms.MessageBox]::Show('履歴を消去するカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
+   $script:last=$null;$script:historyMode='Clear'
+   & $script:setState 'カード履歴クリア待機'
+  } catch {
+   Write-AppLog ('カード履歴クリア案内失敗: '+$_.Exception.Message) 'ERROR'
+   $script:historyMode='WaitRelease';$script:releaseMisses=0
+   & $script:setState 'カード取外し待機'
+  }
  })
  $quit.add_Click({[Windows.Forms.Application]::ExitThread()})
  $script:tray.add_DoubleClick({$script:tray.ContextMenuStrip.Show([Windows.Forms.Cursor]::Position)})
@@ -70,12 +160,60 @@ try {
    if(-not $script:registrationProcess.HasExited){return}
    $script:registrationProcess.Dispose()
    $script:registrationProcess=$null
+   if($script:historyMode -eq 'Register'){
+    $script:historyMode='WaitRelease';$script:releaseMisses=0
+    & $script:setState 'カード取外し待機'
+    return
+   }
   }
+  if($script:historyMode -eq 'CopyPrompt' -or $script:historyMode -eq 'ClearPrompt' -or $script:historyMode -eq 'Register'){return}
   if($script:ctx -eq [IntPtr]::Zero){return}
   try {
-  $uid=Try-GetNfcUid $script:ctx $script:reader
+   if($script:historyMode -eq 'WaitRelease'){
+    # A temporary failure to read the UID does not prove physical removal.
+    try {
+     if(Test-CardPhysicallyAbsent $script:ctx $script:reader){
+      $script:releaseMisses++
+      if($script:releaseMisses -ge 3){
+       $script:historyMode='Normal';$script:last=$null;$script:releaseMisses=0
+       Write-AppLog 'カード取外しを確認して監視再開'
+       & $script:setState '監視中'
+      }
+     } else {$script:releaseMisses=0}
+    } catch {
+     $script:releaseMisses=0
+     Write-AppLog ('カード取外し確認失敗: '+$_.Exception.Message) 'ERROR'
+    }
+    return
+   }
+   $uid=Try-GetNfcUid $script:ctx $script:reader
   if($uid -and $uid -ne $script:last){
    $script:last=$uid; Write-AppLog "UID検出: $uid"
+   if($script:historyMode -eq 'Copy'){
+    try {
+     $history=Get-CardHistory $script:ctx $script:reader
+     if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
+     Write-AppLog 'カード履歴をコピー'
+     $script:tray.ShowBalloonTip(3000,'ピッとフロー','カード履歴をクリップボードへコピーしました。',[Windows.Forms.ToolTipIcon]::Info)
+    } catch {
+     Write-AppLog ('カード履歴のコピー失敗: '+$_.Exception.Message) 'ERROR'
+     $script:tray.ShowBalloonTip(3000,'ピッとフロー',$_.Exception.Message,[Windows.Forms.ToolTipIcon]::Error)
+    } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
+    return
+   }
+   if($script:historyMode -eq 'Clear'){
+    try {
+     $history=Get-CardHistory $script:ctx $script:reader
+     if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
+     Clear-CardHistory $script:ctx $script:reader
+     Write-AppLog 'カード履歴をクリア'
+     $script:tray.ShowBalloonTip(3000,'ピッとフロー','カード履歴を消去しました。',[Windows.Forms.ToolTipIcon]::Info)
+    } catch {
+     Write-AppLog ('カード履歴のクリア失敗: '+$_.Exception.Message) 'ERROR'
+     $script:tray.ShowBalloonTip(3000,'ピッとフロー',$_.Exception.Message,[Windows.Forms.ToolTipIcon]::Error)
+    } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
+    return
+   }
    $csv=Join-Path $base 'フロー登録.csv'
    try {
     $rows = @(if (Test-Path $csv) { Import-Csv -LiteralPath $csv -Encoding UTF8 })
@@ -84,8 +222,16 @@ try {
      Write-AppLog "未登録カード: $uid"
      $reg=Join-Path $base 'カード登録.ps1'
      $args='-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -DetectedUid "{1}" -FromMonitor' -f $reg,$uid
-     $p=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $args -WorkingDirectory $base -PassThru
-     $p.WaitForExit()
+     $script:historyMode='Register'
+     & $script:setState 'カード登録中'
+     try {
+      $p=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $args -WorkingDirectory $base -WindowStyle Hidden -PassThru
+      $p.WaitForExit()
+     } finally {
+      if($p){$p.Dispose()}
+      $script:historyMode='WaitRelease';$script:releaseMisses=0
+      & $script:setState 'カード取外し待機'
+     }
     } elseif($matches.Count -gt 1){Write-AppLog "カード登録が重複しています: $uid" 'ERROR'
     } elseif([string]$matches[0].Enabled -ne '1'){Write-AppLog "無効カード: $uid"
     } else {
@@ -93,6 +239,11 @@ try {
      if(!(Test-Path -LiteralPath $bat -PathType Leaf)){Write-AppLog "BATが見つかりません: $bat" 'ERROR'
      } elseif([IO.Path]::GetExtension($bat) -ine '.bat'){Write-AppLog "BAT以外は実行できません: $bat" 'ERROR'
      } else {
+      $pcName=[string]$env:COMPUTERNAME
+      if($pcName.Length-gt 10){$pcName=$pcName.Substring(0,10)}
+      $entry=('{0:yyyy-MM-dd_HH:mm:ss}_{1}' -f (Get-Date),$pcName)
+      try {Add-CardHistory $script:ctx $script:reader $entry;Write-AppLog "カード履歴書込み: $entry"}
+      catch {Write-AppLog ('カード履歴の書込み失敗（フローは継続）: '+$_.Exception.Message) 'ERROR'}
       Write-AppLog "フロー開始: $bat"
       $pi=New-Object Diagnostics.ProcessStartInfo
       $pi.FileName=$bat; $pi.Arguments=('"{0}"' -f $uid)
