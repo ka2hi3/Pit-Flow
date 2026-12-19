@@ -28,6 +28,9 @@ try {
  $label=New-Object Windows.Forms.Label; $label.Text='用途が分かるフロー名を入力してください。'; $label.Left=15; $label.Top=15; $label.Width=410; $form.Controls.Add($label)
  $box=New-Object Windows.Forms.TextBox; $box.Left=15; $box.Top=40; $box.Width=410; $form.Controls.Add($box)
  $ok=New-Object Windows.Forms.Button; $ok.Text='登録'; $ok.Left=335; $ok.Top=74; $ok.DialogResult='OK'; $form.Controls.Add($ok); $form.AcceptButton=$ok
+ $form.TopMost=$true
+ $form.ActiveControl=$box
+ $form.add_Shown({$form.Activate();[void]$box.Focus()})
  if($form.ShowDialog()-ne'OK'){return}
  $csv=Join-Path $base 'フロー登録.csv'
  $rows = @(if (Test-Path $csv) { Import-Csv -LiteralPath $csv -Encoding UTF8 })

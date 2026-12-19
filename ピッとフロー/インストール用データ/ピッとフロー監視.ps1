@@ -63,6 +63,7 @@ $script:timer=$null
 $script:icon=$null
 $script:historyMode='Normal'
 $script:releaseMisses=0
+$script:resultForm=$null
 try {
  $owned=$mutex.WaitOne(0,$false)
  if(!$owned){exit}
@@ -88,6 +89,20 @@ try {
  $script:setState={ param([string]$value)
   $script:state.Text='稼働状態: '+$value
   $script:tray.Text='ピッとフロー - '+$value
+ }
+ $script:showHistoryResult={ param([string]$message)
+  if($script:resultForm -and -not $script:resultForm.IsDisposed){$script:resultForm.Close()}
+  $notice=New-Object Windows.Forms.Form
+  $notice.Text='ピッとフロー';$notice.Width=410;$notice.Height=135
+  $notice.StartPosition='CenterScreen';$notice.FormBorderStyle='FixedDialog'
+  $notice.MaximizeBox=$false;$notice.MinimizeBox=$false;$notice.TopMost=$true
+  $notice.ControlBox=$false
+  $label=New-Object Windows.Forms.Label
+  $label.AutoSize=$false;$label.Left=15;$label.Top=17;$label.Width=370;$label.Height=65
+  $label.Text=$message+"`r`nカードを離すと、この画面は閉じます。"
+  $notice.Controls.Add($label)
+  $script:resultForm=$notice
+  $notice.Show()
  }
  $script:launchRegistration={
   try {
@@ -176,6 +191,7 @@ try {
       $script:releaseMisses++
       if($script:releaseMisses -ge 3){
        $script:historyMode='Normal';$script:last=$null;$script:releaseMisses=0
+       if($script:resultForm -and -not $script:resultForm.IsDisposed){$script:resultForm.Close();$script:resultForm=$null}
        Write-AppLog 'カード取外しを確認して監視再開'
        & $script:setState '監視中'
       }
@@ -194,10 +210,10 @@ try {
      $history=Get-CardHistory $script:ctx $script:reader
      if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
      Write-AppLog 'カード履歴をコピー'
-     $script:tray.ShowBalloonTip(3000,'ピッとフロー','カード履歴をクリップボードへコピーしました。',[Windows.Forms.ToolTipIcon]::Info)
+     & $script:showHistoryResult 'カード履歴をクリップボードへコピーしました。'
     } catch {
      Write-AppLog ('カード履歴のコピー失敗: '+$_.Exception.Message) 'ERROR'
-     $script:tray.ShowBalloonTip(3000,'ピッとフロー',$_.Exception.Message,[Windows.Forms.ToolTipIcon]::Error)
+     & $script:showHistoryResult ('カード履歴の操作に失敗しました。'+$_.Exception.Message)
     } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
     return
    }
@@ -207,10 +223,10 @@ try {
      if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
      Clear-CardHistory $script:ctx $script:reader
      Write-AppLog 'カード履歴をクリア'
-     $script:tray.ShowBalloonTip(3000,'ピッとフロー','カード履歴を消去しました。',[Windows.Forms.ToolTipIcon]::Info)
+     & $script:showHistoryResult 'カード履歴を消去しました。'
     } catch {
      Write-AppLog ('カード履歴のクリア失敗: '+$_.Exception.Message) 'ERROR'
-     $script:tray.ShowBalloonTip(3000,'ピッとフロー',$_.Exception.Message,[Windows.Forms.ToolTipIcon]::Error)
+     & $script:showHistoryResult ('カード履歴の操作に失敗しました。'+$_.Exception.Message)
     } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
     return
    }
@@ -242,8 +258,14 @@ try {
       $pcName=[string]$env:COMPUTERNAME
       if($pcName.Length-gt 10){$pcName=$pcName.Substring(0,10)}
       $entry=('{0:yyyy-MM-dd_HH:mm:ss}_{1}' -f (Get-Date),$pcName)
-      try {Add-CardHistory $script:ctx $script:reader $entry;Write-AppLog "カード履歴書込み: $entry"}
+      $historyWriteOk=$false
+      try {Add-CardHistory $script:ctx $script:reader $entry;$historyWriteOk=$true;Write-AppLog "カード履歴書込み: $entry"}
       catch {Write-AppLog ('カード履歴の書込み失敗（フローは継続）: '+$_.Exception.Message) 'ERROR'}
+      $cardRemovedEarly=$false
+      if(-not $historyWriteOk){
+       try {$cardRemovedEarly=Test-CardPhysicallyAbsent $script:ctx $script:reader} catch {Write-AppLog ('カード状態確認失敗: '+$_.Exception.Message) 'ERROR'}
+      }
+
       Write-AppLog "フロー開始: $bat"
       $pi=New-Object Diagnostics.ProcessStartInfo
       $pi.FileName=$bat; $pi.Arguments=('"{0}"' -f $uid)
@@ -251,6 +273,10 @@ try {
       $pi.UseShellExecute=$true; $pi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
       [void][Diagnostics.Process]::Start($pi)
       Write-AppLog 'フロー開始成功'
+      if($cardRemovedEarly){
+       Write-AppLog '履歴書込み前にカードが離された可能性があります。再タッチを案内' 'ERROR'
+       [Windows.Forms.MessageBox]::Show('カードが離れたため履歴を書き込めませんでした。カードを再度タッチしてください。`r`nフロー起動要求は送信済みです。','ピッとフロー')|Out-Null
+      }
      }
     }
    } catch {Write-AppLog ("実行処理に失敗しました: "+$_.Exception.Message) 'ERROR'}
@@ -267,6 +293,7 @@ try {
  [Windows.Forms.MessageBox]::Show($_.Exception.Message,'ピッとフロー監視エラー')|Out-Null
 } finally {
  if($script:timer){$script:timer.Stop();$script:timer.Dispose()}
+ if($script:resultForm -and -not $script:resultForm.IsDisposed){$script:resultForm.Close()}
  if($script:tray){$script:tray.Visible=$false;$script:tray.Dispose()}
  if($script:icon){$script:icon.Dispose()}
  if($script:ctx -ne [IntPtr]::Zero){[void][PitFlowPcsc.Native]::SCardReleaseContext($script:ctx)}
