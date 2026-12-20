@@ -134,6 +134,7 @@ try {
   $l.Left=15;$l.Top=18;$l.Width=400;$l.Height=65
   $l.Text=$message
   $f.Controls.Add($l);$script:promptForm=$f;$f.Show()
+  $f.Refresh()
  }
  $script:showRetryError={ param([string]$message)
   & $script:closePrompt
