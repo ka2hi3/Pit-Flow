@@ -73,13 +73,28 @@ try {
  $doneLabel.Left=15;$doneLabel.Top=24;$doneLabel.Width=410;$doneLabel.Height=55
  $done.Controls.Add($doneLabel)
  if($ctx -eq [IntPtr]::Zero){$ctx=Open-Pcsc;$reader=Select-NfcReader $ctx}
- $missing=0;$donePoll=New-Object Windows.Forms.Timer;$donePoll.Interval=400
- $donePoll.Add_Tick({
-  try {
-   if(-not (Try-GetNfcUid $ctx $reader)){$missing++}else{$missing=0}
-   if($missing -ge 3){$donePoll.Stop();$done.Close()}
-  } catch {$missing=0}
- })
+$script:missing=0
+$donePoll=New-Object Windows.Forms.Timer
+$donePoll.Interval=400
+
+$donePoll.Add_Tick({
+ try {
+  if(-not (Try-GetNfcUid $ctx $reader)){
+   $script:missing++
+  }else{
+   $script:missing=0
+  }
+
+  if($script:missing -ge 3){
+   $donePoll.Stop()
+   $done.Close()
+  }
+ } catch {
+  $script:missing=0
+  Write-AppLog ('カード取外し確認失敗: '+$_.Exception.Message) 'ERROR'
+ }
+})
+
  try {$donePoll.Start();[void]$done.ShowDialog()}finally{$donePoll.Stop();$donePoll.Dispose();$done.Dispose()}
 } catch {
  Write-AppLog ("カード登録失敗: "+$_.Exception.Message) 'ERROR'
