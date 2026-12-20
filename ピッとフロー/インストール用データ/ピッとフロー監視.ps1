@@ -63,7 +63,27 @@ $script:timer=$null
 $script:icon=$null
 $script:historyMode='Normal'
 $script:releaseMisses=0
+$script:errorPromptPending=$false
 $script:resultForm=$null
+$script:promptForm=$null
+$script:retryUid=$null
+$script:retryEntry=$null
+$script:retryBat=$null
+$script:acceptedTimer=$null
+$script:acceptedForm=$null
+$script:tickBusy=$false
+# Reader auto-recovery: retry every 5 seconds without blocking the tray UI.
+$script:nextReaderRetry=[datetime]::MinValue
+$script:readerErrorLogged=$false
+$script:readerHealthCheck=[datetime]::MinValue
+function Reset-PitFlowReader {
+ if($script:ctx -ne [IntPtr]::Zero){
+  try{[void][PitFlowPcsc.Native]::SCardReleaseContext($script:ctx)}catch{}
+ }
+ $script:ctx=[IntPtr]::Zero
+ $script:reader=$null
+ $script:last=$null
+}
 try {
  $owned=$mutex.WaitOne(0,$false)
  if(!$owned){exit}
@@ -99,10 +119,78 @@ try {
   $notice.ControlBox=$false
   $label=New-Object Windows.Forms.Label
   $label.AutoSize=$false;$label.Left=15;$label.Top=17;$label.Width=370;$label.Height=65
-  $label.Text=$message+"`r`nカードを離すと、この画面は閉じます。"
+  $label.Text=$message+"`r`nリーダーに置いたカードを取ってください。"
   $notice.Controls.Add($label)
   $script:resultForm=$notice
   $notice.Show()
+ }
+ $script:showPrompt={ param([string]$message)
+  if($script:promptForm -and -not $script:promptForm.IsDisposed){$script:promptForm.Close()}
+  $f=New-Object Windows.Forms.Form
+  $f.Text='ピッとフロー';$f.Width=440;$f.Height=135
+  $f.StartPosition='CenterScreen';$f.FormBorderStyle='FixedDialog'
+  $f.MaximizeBox=$false;$f.MinimizeBox=$false;$f.TopMost=$true;$f.ControlBox=$false
+  $l=New-Object Windows.Forms.Label
+  $l.Left=15;$l.Top=18;$l.Width=400;$l.Height=65
+  $l.Text=$message
+  $f.Controls.Add($l);$script:promptForm=$f;$f.Show()
+ }
+ $script:showRetryError={ param([string]$message)
+  & $script:closePrompt
+  $f=New-Object Windows.Forms.Form
+  $f.Text='ピッとフロー';$f.Width=440;$f.Height=185
+  $f.StartPosition='CenterScreen';$f.FormBorderStyle='FixedDialog'
+  $f.MaximizeBox=$false;$f.MinimizeBox=$false;$f.TopMost=$true;$f.ControlBox=$false
+  $l=New-Object Windows.Forms.Label
+  $l.Left=15;$l.Top=16;$l.Width=400;$l.Height=85;$l.Text=$message
+  $b=New-Object Windows.Forms.Button
+  $b.Text='キャンセル';$b.Width=100;$b.Height=28;$b.Left=310;$b.Top=107
+  $b.Add_Click({
+    $script:errorPromptPending=$false
+    & $script:closePrompt
+    Write-AppLog '履歴再試行案内をキャンセル'
+  })
+  $f.Controls.Add($l);$f.Controls.Add($b)
+  $script:promptForm=$f;$script:errorPromptPending=$true
+  $f.Show()
+ }
+ $script:closePrompt={
+  if($script:promptForm -and -not $script:promptForm.IsDisposed){$script:promptForm.Close()}
+  $script:promptForm=$null
+ }
+ $script:showAccepted={
+  if($script:acceptedTimer){$script:acceptedTimer.Stop();$script:acceptedTimer.Dispose();$script:acceptedTimer=$null}
+  & $script:showPrompt 'カードを受け付けました。フローを実行します。'
+  $script:acceptedForm=$script:promptForm
+  [Windows.Forms.Application]::DoEvents()
+  $script:acceptedTimer=New-Object Windows.Forms.Timer
+  $script:acceptedTimer.Interval=3000
+  $script:acceptedTimer.Add_Tick({
+   $script:acceptedTimer.Stop()
+   if($script:promptForm -and [object]::ReferenceEquals($script:promptForm,$script:acceptedForm)){
+    & $script:closePrompt
+   }
+   $script:acceptedForm=$null
+  })
+  $script:acceptedTimer.Start()
+ }
+ $script:startBat={ param([string]$bat,[string]$uid)
+  Write-AppLog "フロー開始: $bat"
+  $pi=New-Object Diagnostics.ProcessStartInfo
+  $pi.FileName=$bat;$pi.Arguments=('"{0}"' -f $uid)
+  $pi.WorkingDirectory=Split-Path -Parent $bat
+  $pi.UseShellExecute=$true;$pi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
+  [void][Diagnostics.Process]::Start($pi)
+  Write-AppLog 'フロー開始成功'
+ }
+ $script:writeAndVerify={ param([string]$uid,[string]$entry)
+  $present=Try-GetNfcUid $script:ctx $script:reader
+  if($present -ne $uid){throw 'カードのUIDが一致しません。'}
+  Add-CardHistory $script:ctx $script:reader $entry
+  $actual=Get-CardHistory $script:ctx $script:reader
+  $lines=@($actual -split '\r?\n')
+  if($lines -cnotcontains $entry){throw '履歴の再読取り照合に失敗しました。'}
+  Write-AppLog "カード履歴書込み・再読取り一致: $entry"
  }
  $script:launchRegistration={
   try {
@@ -130,47 +218,30 @@ try {
  })
  $historyCopy.add_Click({
   if($script:historyMode -ne 'Normal'){return}
-  $script:historyMode='CopyPrompt'
-  & $script:setState 'カード履歴コピー案内中'
-  try {
-   [Windows.Forms.MessageBox]::Show('履歴を読み取るカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
-   $script:last=$null;$script:historyMode='Copy'
-   & $script:setState 'カード履歴コピー待機'
-  } catch {
-   Write-AppLog ('カード履歴コピー案内失敗: '+$_.Exception.Message) 'ERROR'
-   $script:historyMode='WaitRelease';$script:releaseMisses=0
-   & $script:setState 'カード取外し待機'
-  }
+  $script:historyMode='Copy';$script:last=$null
+  & $script:setState 'カード履歴コピー待機'
+  & $script:showPrompt "履歴をコピーするカードをリーダーに置いてください。`r`n完了するまでカードを置いたままにしてください。"
  })
  $historyClear.add_Click({
   if($script:historyMode -ne 'Normal'){return}
-  $script:historyMode='ClearPrompt'
-  & $script:setState 'カード履歴クリア案内中'
-  try {
-   [Windows.Forms.MessageBox]::Show('履歴を消去するカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
-   $script:last=$null;$script:historyMode='Clear'
-   & $script:setState 'カード履歴クリア待機'
-  } catch {
-   Write-AppLog ('カード履歴クリア案内失敗: '+$_.Exception.Message) 'ERROR'
-   $script:historyMode='WaitRelease';$script:releaseMisses=0
-   & $script:setState 'カード取外し待機'
-  }
+  $script:historyMode='Clear';$script:last=$null
+  & $script:setState 'カード履歴クリア待機'
+  & $script:showPrompt "履歴をクリアするカードをリーダーに置いてください。`r`n完了するまでカードを置いたままにしてください。"
  })
  $quit.add_Click({[Windows.Forms.Application]::ExitThread()})
  $script:tray.add_DoubleClick({$script:tray.ContextMenuStrip.Show([Windows.Forms.Cursor]::Position)})
  Write-AppLog '監視開始 (タスクトレイ)'
- try {
-  $script:ctx=Open-Pcsc
-  $script:reader=Select-NfcReader $script:ctx
-  Write-AppLog "使用リーダー: $script:reader"
-  & $script:setState '監視中'
- } catch {
-  Write-AppLog ('リーダー初期化失敗: '+$_.Exception.Message) 'ERROR'
-  & $script:setState 'エラー (リーダー未接続)'
- }
+ # Do not exit if the PC/SC reader is absent at startup.
+ $script:ctx=[IntPtr]::Zero
+ $script:reader=$null
+ $script:nextReaderRetry=[datetime]::MinValue
+ & $script:setState 'リーダー接続待機中'
  $script:timer=New-Object System.Windows.Forms.Timer
  $script:timer.Interval=400
  $script:timer.add_Tick({
+  if($script:tickBusy){return}
+  $script:tickBusy=$true
+  try {
   if($script:registrationProcess){
    if(-not $script:registrationProcess.HasExited){return}
    $script:registrationProcess.Dispose()
@@ -181,9 +252,72 @@ try {
     return
    }
   }
-  if($script:historyMode -eq 'CopyPrompt' -or $script:historyMode -eq 'ClearPrompt' -or $script:historyMode -eq 'Register'){return}
-  if($script:ctx -eq [IntPtr]::Zero){return}
+  if($script:historyMode -eq 'Register'){return}
+  if($script:ctx -eq [IntPtr]::Zero -or [string]::IsNullOrWhiteSpace([string]$script:reader)){
+   if([datetime]::UtcNow -lt $script:nextReaderRetry){return}
+   $script:nextReaderRetry=[datetime]::UtcNow.AddSeconds(5)
+   Reset-PitFlowReader
+   try {
+    $script:ctx=Open-Pcsc
+    $script:reader=Select-NfcReader $script:ctx
+    if([string]::IsNullOrWhiteSpace([string]$script:reader)){throw 'カードリーダーが見つかりません'}
+    $script:readerErrorLogged=$false
+    $script:readerHealthCheck=[datetime]::UtcNow.AddSeconds(5)
+    Write-AppLog "リーダー再接続成功: $script:reader"
+    & $script:setState '監視中'
+   } catch {
+    Reset-PitFlowReader
+    if(-not $script:readerErrorLogged){
+     Write-AppLog ('リーダー再接続待機: '+$_.Exception.Message) 'ERROR'
+     $script:readerErrorLogged=$true
+    }
+    & $script:setState 'リーダー接続待機中'
+   }
+   return
+  }
+  # Check reader presence independently of UID reads, including when no card is present.
+  if([datetime]::UtcNow -ge $script:readerHealthCheck){
+   $script:readerHealthCheck=[datetime]::UtcNow.AddSeconds(5)
+   try {[void](Test-CardPhysicallyAbsent $script:ctx $script:reader)}
+   catch {
+    Write-AppLog ('リーダー接続が切れました: '+$_.Exception.Message) 'ERROR'
+    Reset-PitFlowReader
+    $script:nextReaderRetry=[datetime]::UtcNow.AddSeconds(5)
+    & $script:setState 'リーダー接続待機中'
+    return
+   }
+  }
   try {
+     if($script:historyMode -eq 'RetryWaitRemoval'){
+      if(Test-CardPhysicallyAbsent $script:ctx $script:reader){
+       $script:releaseMisses++
+       if($script:releaseMisses -ge 3){
+        $script:releaseMisses=0;$script:historyMode='Normal';$script:last=$null
+        $script:retryUid=$null;$script:retryEntry=$null;$script:retryBat=$null
+        # Keep the error message until cancel or next card detection.
+        & $script:setState '監視中'
+        Write-AppLog '読取り失敗後のカード取外しを確認し、通常受付へ復帰'
+       }
+      }else{$script:releaseMisses=0}
+      return
+     }
+     if($script:historyMode -eq 'RetryWrongCard'){
+      if(Test-CardPhysicallyAbsent $script:ctx $script:reader){
+       $script:releaseMisses++
+       if($script:releaseMisses -ge 3){
+        $script:releaseMisses=0
+        $script:historyMode='Normal';$script:last=$null
+        $script:retryUid=$null;$script:retryEntry=$null;$script:retryBat=$null
+        & $script:closePrompt
+        & $script:setState '監視中'
+       }
+      }else{$script:releaseMisses=0}
+      return
+     }
+     if($script:historyMode -eq 'RetryWaitCard'){
+      $script:historyMode='RetryWaitRemoval';$script:releaseMisses=0
+      return
+     }
    if($script:historyMode -eq 'WaitRelease'){
     # A temporary failure to read the UID does not prove physical removal.
     try {
@@ -191,6 +325,7 @@ try {
       $script:releaseMisses++
       if($script:releaseMisses -ge 3){
        $script:historyMode='Normal';$script:last=$null;$script:releaseMisses=0
+       & $script:closePrompt
        if($script:resultForm -and -not $script:resultForm.IsDisposed){$script:resultForm.Close();$script:resultForm=$null}
        Write-AppLog 'カード取外しを確認して監視再開'
        & $script:setState '監視中'
@@ -204,8 +339,13 @@ try {
    }
    $uid=Try-GetNfcUid $script:ctx $script:reader
   if($uid -and $uid -ne $script:last){
+   if($script:errorPromptPending){
+    $script:errorPromptPending=$false
+    & $script:closePrompt
+   }
    $script:last=$uid; Write-AppLog "UID検出: $uid"
    if($script:historyMode -eq 'Copy'){
+    & $script:closePrompt
     try {
      $history=Get-CardHistory $script:ctx $script:reader
      if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
@@ -218,10 +358,12 @@ try {
     return
    }
    if($script:historyMode -eq 'Clear'){
+    & $script:closePrompt
     try {
      $history=Get-CardHistory $script:ctx $script:reader
      if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
      Clear-CardHistory $script:ctx $script:reader
+     if((Get-CardHistory $script:ctx $script:reader) -ne ''){throw '消去後の再読取りで履歴が残っています。'}
      Write-AppLog 'カード履歴をクリア'
      & $script:showHistoryResult 'カード履歴を消去しました。'
     } catch {
@@ -258,25 +400,25 @@ try {
       $pcName=[string]$env:COMPUTERNAME
       if($pcName.Length-gt 10){$pcName=$pcName.Substring(0,10)}
       $entry=('{0:yyyy-MM-dd_HH:mm:ss}_{1}' -f (Get-Date),$pcName)
-      $historyWriteOk=$false
-      try {Add-CardHistory $script:ctx $script:reader $entry;$historyWriteOk=$true;Write-AppLog "カード履歴書込み: $entry"}
-      catch {Write-AppLog ('カード履歴の書込み失敗（フローは継続）: '+$_.Exception.Message) 'ERROR'}
-      $cardRemovedEarly=$false
-      if(-not $historyWriteOk){
-       try {$cardRemovedEarly=Test-CardPhysicallyAbsent $script:ctx $script:reader} catch {Write-AppLog ('カード状態確認失敗: '+$_.Exception.Message) 'ERROR'}
-      }
-
-      Write-AppLog "フロー開始: $bat"
-      $pi=New-Object Diagnostics.ProcessStartInfo
-      $pi.FileName=$bat; $pi.Arguments=('"{0}"' -f $uid)
-      $pi.WorkingDirectory=Split-Path -Parent $bat
-      $pi.UseShellExecute=$true; $pi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
-      [void][Diagnostics.Process]::Start($pi)
-      Write-AppLog 'フロー開始成功'
-      if($cardRemovedEarly){
-       Write-AppLog '履歴書込み前にカードが離された可能性があります。再タッチを案内' 'ERROR'
-       [Windows.Forms.MessageBox]::Show('カードが離れたため履歴を書き込めませんでした。カードを再度タッチしてください。`r`nフロー起動要求は送信済みです。','ピッとフロー')|Out-Null
-      }
+       $verified=$false
+       & $script:showPrompt '読み取り中…カードを離さないで下さい'
+       try {
+        & $script:writeAndVerify $uid $entry
+        $verified=$true
+       } catch {
+        Write-AppLog ('履歴書込み・照合失敗（BAT未実行）: '+$_.Exception.Message) 'ERROR'
+        $script:retryUid=$uid;$script:retryEntry=$entry;$script:retryBat=$bat
+        $script:historyMode='RetryWaitRemoval';$script:releaseMisses=0
+        & $script:setState 'カード再タッチ待機'
+        & $script:showRetryError "履歴を確認できませんでした。`r`nカードを一度取り、再度リーダーに置いてください。`r`n確認できるまでBATは起動しません。"
+       }
+       if($verified){
+        & $script:closePrompt
+        $script:historyMode='WaitRelease';$script:releaseMisses=0
+        & $script:setState 'カード取外し待機'
+        & $script:showAccepted
+        & $script:startBat $bat $uid
+       }
      }
     }
    } catch {Write-AppLog ("実行処理に失敗しました: "+$_.Exception.Message) 'ERROR'}
@@ -285,6 +427,7 @@ try {
    Write-AppLog ('監視処理エラー: '+$_.Exception.Message) 'ERROR'
    & $script:setState 'エラー (ログ確認)'
   }
+  } finally { $script:tickBusy=$false }
  })
  $script:timer.Start()
  [Windows.Forms.Application]::Run()
@@ -292,11 +435,13 @@ try {
  try { Write-AppLog ('監視起動失敗: '+$_.Exception.Message) 'ERROR' } catch {}
  [Windows.Forms.MessageBox]::Show($_.Exception.Message,'ピッとフロー監視エラー')|Out-Null
 } finally {
+ if($script:acceptedTimer){$script:acceptedTimer.Stop();$script:acceptedTimer.Dispose()}
  if($script:timer){$script:timer.Stop();$script:timer.Dispose()}
  if($script:resultForm -and -not $script:resultForm.IsDisposed){$script:resultForm.Close()}
+ if($script:promptForm -and -not $script:promptForm.IsDisposed){$script:promptForm.Close()}
  if($script:tray){$script:tray.Visible=$false;$script:tray.Dispose()}
  if($script:icon){$script:icon.Dispose()}
- if($script:ctx -ne [IntPtr]::Zero){[void][PitFlowPcsc.Native]::SCardReleaseContext($script:ctx)}
+ Reset-PitFlowReader
  if($owned){$mutex.ReleaseMutex()}
  $mutex.Dispose()
  try {Write-AppLog '監視終了'} catch {}

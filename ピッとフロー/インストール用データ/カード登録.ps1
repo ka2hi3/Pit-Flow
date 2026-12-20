@@ -11,13 +11,36 @@ try {
  if(!$FromMonitor -and !$FromTray){Stop-AppMonitor; Write-AppLog '手動登録のため監視停止'}
  $uid=$DetectedUid
  if(!$uid){
-  [Windows.Forms.MessageBox]::Show('登録するカードをカードリーダーへ置いたまま、OKを押してください。','ピッとフロー')|Out-Null
   $ctx=Open-Pcsc; $reader=Select-NfcReader $ctx
-  for($i=0;$i-lt 50 -and !$uid;$i++){$uid=Try-GetNfcUid $ctx $reader; if(!$uid){Start-Sleep -Milliseconds 200}}
-  if(!$uid){throw 'カードを読み取れませんでした。カードを置いたまま、もう一度実行してください。'}
+  $waiting=New-Object Windows.Forms.Form
+  $waiting.Text='ピッとフロー';$waiting.Width=450;$waiting.Height=135
+  $waiting.StartPosition='CenterScreen';$waiting.TopMost=$true
+  $waiting.FormBorderStyle='FixedDialog';$waiting.ControlBox=$false
+  $waitingLabel=New-Object Windows.Forms.Label
+  $waitingLabel.Text="登録するカードをリーダーに置いてください。`r`n読み取りが終わるまで置いたままにしてください。"
+  $waitingLabel.Left=15;$waitingLabel.Top=18;$waitingLabel.Width=410;$waitingLabel.Height=60
+  $waiting.Controls.Add($waitingLabel)
+  $script:registrationDetectedUid=$null
+  $poll=New-Object Windows.Forms.Timer;$poll.Interval=200
+  $poll.Add_Tick({
+   try {
+    $candidate=Try-GetNfcUid $ctx $reader
+    if($candidate){$script:registrationDetectedUid=$candidate;$poll.Stop();$waiting.Close()}
+   } catch { $poll.Stop();$waiting.Close();throw }
+  })
+  try {$poll.Start();[void]$waiting.ShowDialog()} finally {$poll.Stop();$poll.Dispose();$waiting.Dispose()}
+  $uid=$script:registrationDetectedUid
+  if(!$uid){throw 'カードを読み取れませんでした。'}
  } else {
   $answer=[Windows.Forms.MessageBox]::Show("未登録のカードを検出しました。`r`nこのカードにフローを登録しますか？",'ピッとフロー',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Question)
   if($answer-ne[Windows.Forms.DialogResult]::Yes){return}
+ }
+ $csv=Join-Path $base 'フロー登録.csv'
+ $existingRows=@(if(Test-Path -LiteralPath $csv){Import-Csv -LiteralPath $csv -Encoding UTF8})
+ $already=@($existingRows|Where-Object {(($_.UID -replace '\s','').ToUpperInvariant()) -eq $uid})
+ if($already.Count -gt 0){
+  $answer=[Windows.Forms.MessageBox]::Show('このカードは登録済みです。登録内容を変更しますか？`r`n「はい」=変更、「いいえ」=キャンセル','ピッとフロー',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Question)
+  if($answer -ne [Windows.Forms.DialogResult]::Yes){Write-AppLog "登録済みカードの変更をキャンセル: $uid";return}
  }
  $dlg=New-Object Windows.Forms.OpenFileDialog
  $dlg.Filter='バッチファイル (*.bat)|*.bat'; $dlg.Title='カードで開始するフロー（BAT）を選択してください'
@@ -41,7 +64,23 @@ try {
  $rows|Select-Object UID,BatPath,Enabled,Description|Export-Csv -LiteralPath $tmp -NoTypeInformation -Encoding UTF8
  Move-Item -LiteralPath $tmp -Destination $csv -Force
  Write-AppLog "カード登録: $uid / $bat"
- [Windows.Forms.MessageBox]::Show("登録しました。`r`nカードを一度離してから、もう一度タッチしてください。",'ピッとフロー')|Out-Null
+ $done=New-Object Windows.Forms.Form
+ $done.Text='ピッとフロー';$done.Width=450;$done.Height=135
+ $done.StartPosition='CenterScreen';$done.TopMost=$true
+ $done.FormBorderStyle='FixedDialog';$done.ControlBox=$false
+ $doneLabel=New-Object Windows.Forms.Label
+ $doneLabel.Text='登録しました。リーダーに置いたカードを取ってください。'
+ $doneLabel.Left=15;$doneLabel.Top=24;$doneLabel.Width=410;$doneLabel.Height=55
+ $done.Controls.Add($doneLabel)
+ if($ctx -eq [IntPtr]::Zero){$ctx=Open-Pcsc;$reader=Select-NfcReader $ctx}
+ $missing=0;$donePoll=New-Object Windows.Forms.Timer;$donePoll.Interval=400
+ $donePoll.Add_Tick({
+  try {
+   if(-not (Try-GetNfcUid $ctx $reader)){$missing++}else{$missing=0}
+   if($missing -ge 3){$donePoll.Stop();$done.Close()}
+  } catch {$missing=0}
+ })
+ try {$donePoll.Start();[void]$done.ShowDialog()}finally{$donePoll.Stop();$donePoll.Dispose();$done.Dispose()}
 } catch {
  Write-AppLog ("カード登録失敗: "+$_.Exception.Message) 'ERROR'
  [Windows.Forms.MessageBox]::Show($_.Exception.Message,'ピッとフロー',[Windows.Forms.MessageBoxButtons]::OK,[Windows.Forms.MessageBoxIcon]::Error)|Out-Null
