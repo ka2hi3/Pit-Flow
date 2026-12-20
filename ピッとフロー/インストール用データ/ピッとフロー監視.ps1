@@ -176,12 +176,13 @@ try {
   $script:acceptedTimer.Start()
  }
  $script:startBat={ param([string]$bat,[string]$uid)
-  Write-AppLog "フロー開始: $bat"
   $pi=New-Object Diagnostics.ProcessStartInfo
   $pi.FileName=$bat;$pi.Arguments=('"{0}"' -f $uid)
   $pi.WorkingDirectory=Split-Path -Parent $bat
   $pi.UseShellExecute=$true;$pi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
-  [void][Diagnostics.Process]::Start($pi)
+  $startedProcess=[Diagnostics.Process]::Start($pi)
+  if($null -eq $startedProcess){throw 'BAT起動失敗'}
+  Write-AppLog "フロー開始: $bat"
   Write-AppLog 'フロー開始成功'
  }
  $script:writeAndVerify={ param([string]$uid,[string]$entry)
@@ -401,25 +402,30 @@ try {
       $pcName=[string]$env:COMPUTERNAME
       if($pcName.Length-gt 10){$pcName=$pcName.Substring(0,10)}
       $entry=('{0:yyyy-MM-dd_HH:mm:ss}_{1}' -f (Get-Date),$pcName)
-       $verified=$false
-       & $script:showPrompt '読み取り中…カードを離さないで下さい'
+       # BAT起動成功後にのみ履歴を記録する。BATは同じ受付で一度だけ起動する。
+       & $script:showPrompt '処理中…カードを離さないで下さい'
+       $batStarted=$false
        try {
-        & $script:writeAndVerify $uid $entry
-        $verified=$true
-       } catch {
-        Write-AppLog ('履歴書込み・照合失敗（BAT未実行）: '+$_.Exception.Message) 'ERROR'
-        $script:retryUid=$uid;$script:retryEntry=$entry;$script:retryBat=$bat
-        $script:historyMode='RetryWaitRemoval';$script:releaseMisses=0
-        & $script:setState 'カード再タッチ待機'
-        & $script:showRetryError "履歴を確認できませんでした。`r`nカードを一度取り、再度リーダーに置いてください。`r`n確認できるまでBATは起動しません。"
-       }
-       if($verified){
-        & $script:closePrompt
-        $script:historyMode='WaitRelease';$script:releaseMisses=0
-        & $script:setState 'カード取外し待機'
-        & $script:showAccepted
         & $script:startBat $bat $uid
+        $batStarted=$true
+       } catch {
+        # BAT起動失敗はログにもカード履歴にも記録しない。
+        & $script:closePrompt
+        & $script:showPrompt 'フローを起動できませんでした。カードを取ってください。'
        }
+       if($batStarted){
+        try {
+         & $script:writeAndVerify $uid $entry
+         & $script:closePrompt
+         & $script:showAccepted
+        } catch {
+         Write-AppLog ('BAT起動後の履歴記録失敗: '+$_.Exception.Message) 'ERROR'
+         & $script:closePrompt
+         & $script:showPrompt "フローは起動しましたが、カード履歴を記録できませんでした。`r`nカードを取ってください。"
+        }
+       }
+       $script:historyMode='WaitRelease';$script:releaseMisses=0
+       & $script:setState 'カード取外し待機'
      }
     }
    } catch {Write-AppLog ("実行処理に失敗しました: "+$_.Exception.Message) 'ERROR'}
