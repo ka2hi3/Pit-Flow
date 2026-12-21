@@ -174,6 +174,34 @@ function Add-CardHistory([IntPtr]$Context,[string]$Reader,[string]$Entry) {
   Write-Type2UserArea $con.Card $con.Protocol $data
  } finally {[void][PitFlowPcsc.Native]::SCardDisconnect($con.Card,0)}
 }
+# Clean malformed history only when the user explicitly copies history.
+function Get-CleanCardHistory([IntPtr]$Context,[string]$Reader) {
+ $raw=Get-CardHistory $Context $Reader
+ if([string]::IsNullOrEmpty($raw)){return ''}
+ $lines=@($raw -split "`r?`n")
+ $valid=New-Object 'System.Collections.Generic.List[string]'
+ $removed=0
+ foreach($line in $lines){
+  $m=[regex]::Match($line,'^(?<stamp>\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2})_(?<pc>[^\r\n]{1,10})$')
+  $date=[datetime]::MinValue
+  if($m.Success -and [datetime]::TryParseExact($m.Groups['stamp'].Value,'yyyy-MM-dd_HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date)){
+   $valid.Add($line)
+  }else{$removed++}
+ }
+ $clean=$valid.ToArray() -join "`r`n"
+ if($removed -eq 0){return $raw}
+ # Preserve the original read in memory until verification completes.
+ $con=Connect-NfcCard $Context $Reader
+ try {
+  $area=Read-Type2UserArea $con.Card $con.Protocol
+  $data=Get-NdefTlvBytes (ConvertTo-NdefText $clean) $area.Capacity
+  Write-Type2UserArea $con.Card $con.Protocol $data
+ } finally {[void][PitFlowPcsc.Native]::SCardDisconnect($con.Card,0)}
+ $check=Get-CardHistory $Context $Reader
+ if($check -cne $clean){throw '履歴クリーニング後の再読取り照合に失敗しました。'}
+ Write-AppLog ("履歴クリーニング完了: 不完全な履歴 $removed 件を除外")
+ return $clean
+}
 function Clear-CardHistory([IntPtr]$Context,[string]$Reader) {
  $con=Connect-NfcCard $Context $Reader
  try {$area=Read-Type2UserArea $con.Card $con.Protocol;$data=Get-NdefTlvBytes (ConvertTo-NdefText '') $area.Capacity;Write-Type2UserArea $con.Card $con.Protocol $data}

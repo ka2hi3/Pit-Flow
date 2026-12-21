@@ -6,6 +6,44 @@
 Add-Type -AssemblyName System.Windows.Forms
 $base=Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $base 'ピッとフロー共通.ps1')
+# PC/SC state check independent of UID/APDU read success.
+if (-not ('PitFlowRegistrationPresence.Native' -as [type])) {
+ Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace PitFlowRegistrationPresence {
+ public static class Native {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct ReaderState {
+   [MarshalAs(UnmanagedType.LPWStr)] public string szReader;
+   public IntPtr pvUserData;
+   public uint dwCurrentState;
+   public uint dwEventState;
+   public uint cbAtr;
+   [MarshalAs(UnmanagedType.ByValArray, SizeConst=36)] public byte[] rgbAtr;
+  }
+  [DllImport("winscard.dll", EntryPoint="SCardGetStatusChangeW", CharSet=CharSet.Unicode, ExactSpelling=true)]
+  public static extern int SCardGetStatusChange(IntPtr context, uint timeout, [In, Out] ReaderState[] states, uint count);
+ }
+}
+'@
+}
+function Test-RegistrationCardAbsent([IntPtr]$Context,[string]$Reader) {
+ $state=New-Object PitFlowRegistrationPresence.Native+ReaderState
+ $state.szReader=$Reader
+ $state.pvUserData=[IntPtr]::Zero
+ $state.dwCurrentState=0
+ $state.rgbAtr=New-Object byte[] 36
+ $states=[PitFlowRegistrationPresence.Native+ReaderState[]]@($state)
+ $rc=[PitFlowRegistrationPresence.Native]::SCardGetStatusChange($Context,0,$states,1)
+ if($rc -ne 0){
+  $code=[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rc),0)
+  throw ('カード状態取得失敗: 0x{0:X8}' -f $code)
+ }
+ $flags=$states[0].dwEventState
+ # EMPTY=0x10, PRESENT=0x20, UNKNOWN=0x04, UNAVAILABLE=0x08.
+ return ((($flags -band 0x10) -ne 0) -and (($flags -band 0x20) -eq 0) -and (($flags -band 0x000C) -eq 0))
+}
 $ctx=[IntPtr]::Zero
 try {
  if(!$FromMonitor -and !$FromTray){Stop-AppMonitor; Write-AppLog '手動登録のため監視停止'}
@@ -76,21 +114,19 @@ try {
 $script:missing=0
 $donePoll=New-Object Windows.Forms.Timer
 $donePoll.Interval=400
-
 $donePoll.Add_Tick({
  try {
-  if(-not (Try-GetNfcUid $ctx $reader)){
+  if(Test-RegistrationCardAbsent $ctx $reader){
    $script:missing++
   }else{
    $script:missing=0
   }
-
   if($script:missing -ge 3){
    $donePoll.Stop()
    $done.Close()
   }
  } catch {
-  $script:missing=0
+  # Do not count an API error as a card removal, or reset the count.
   Write-AppLog ('カード取外し確認失敗: '+$_.Exception.Message) 'ERROR'
  }
 })

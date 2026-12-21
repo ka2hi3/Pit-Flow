@@ -119,7 +119,7 @@ try {
   $notice.ControlBox=$false
   $label=New-Object Windows.Forms.Label
   $label.AutoSize=$false;$label.Left=15;$label.Top=17;$label.Width=370;$label.Height=65
-  $label.Text=$message+"`r`nリーダーに置いたカードを取ってください。"
+  $label.Text=$message+"`r`nカードを取り除いてください。"
   $notice.Controls.Add($label)
   $script:resultForm=$notice
   $notice.Show()
@@ -161,7 +161,7 @@ try {
  }
  $script:showAccepted={
   if($script:acceptedTimer){$script:acceptedTimer.Stop();$script:acceptedTimer.Dispose();$script:acceptedTimer=$null}
-  & $script:showPrompt 'カードを受け付けました。フローを実行します。'
+  & $script:showPrompt 'フローを起動しました。カードを取り除いても大丈夫です。'
   $script:acceptedForm=$script:promptForm
   [Windows.Forms.Application]::DoEvents()
   $script:acceptedTimer=New-Object Windows.Forms.Timer
@@ -222,13 +222,13 @@ try {
   if($script:historyMode -ne 'Normal'){return}
   $script:historyMode='Copy';$script:last=$null
   & $script:setState 'カード履歴コピー待機'
-  & $script:showPrompt "履歴をコピーするカードをリーダーに置いてください。`r`n完了するまでカードを置いたままにしてください。"
+  & $script:showPrompt '履歴をコピーするカードをタッチしてください。'
  })
  $historyClear.add_Click({
   if($script:historyMode -ne 'Normal'){return}
   $script:historyMode='Clear';$script:last=$null
   & $script:setState 'カード履歴クリア待機'
-  & $script:showPrompt "履歴をクリアするカードをリーダーに置いてください。`r`n完了するまでカードを置いたままにしてください。"
+  & $script:showPrompt '履歴をクリアするカードをタッチしてください。'
  })
  $quit.add_Click({[Windows.Forms.Application]::ExitThread()})
  $script:tray.add_DoubleClick({$script:tray.ContextMenuStrip.Show([Windows.Forms.Cursor]::Position)})
@@ -349,13 +349,13 @@ try {
    if($script:historyMode -eq 'Copy'){
     & $script:closePrompt
     try {
-     $history=Get-CardHistory $script:ctx $script:reader
+     $history=Get-CleanCardHistory $script:ctx $script:reader
      if([string]::IsNullOrEmpty($history)){[Windows.Forms.Clipboard]::Clear()}else{[Windows.Forms.Clipboard]::SetText($history)}
      Write-AppLog 'カード履歴をコピー'
-     & $script:showHistoryResult 'カード履歴をクリップボードへコピーしました。'
+     & $script:showHistoryResult '履歴をコピーしました。'
     } catch {
      Write-AppLog ('カード履歴のコピー失敗: '+$_.Exception.Message) 'ERROR'
-     & $script:showHistoryResult ('カード履歴の操作に失敗しました。'+$_.Exception.Message)
+     & $script:showHistoryResult '履歴のコピーに失敗しました。'
     } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
     return
    }
@@ -367,10 +367,10 @@ try {
      Clear-CardHistory $script:ctx $script:reader
      if((Get-CardHistory $script:ctx $script:reader) -ne ''){throw '消去後の再読取りで履歴が残っています。'}
      Write-AppLog 'カード履歴をクリア'
-     & $script:showHistoryResult 'カード履歴を消去しました。'
+     & $script:showHistoryResult '履歴をクリアしました。'
     } catch {
      Write-AppLog ('カード履歴のクリア失敗: '+$_.Exception.Message) 'ERROR'
-     & $script:showHistoryResult ('カード履歴の操作に失敗しました。'+$_.Exception.Message)
+     & $script:showHistoryResult '履歴のクリアに失敗しました。'
     } finally {$script:historyMode='WaitRelease';$script:releaseMisses=0;& $script:setState 'カード取外し待機'}
     return
    }
@@ -402,26 +402,26 @@ try {
       $pcName=[string]$env:COMPUTERNAME
       if($pcName.Length-gt 10){$pcName=$pcName.Substring(0,10)}
       $entry=('{0:yyyy-MM-dd_HH:mm:ss}_{1}' -f (Get-Date),$pcName)
-       # BAT起動成功後にのみ履歴を記録する。BATは同じ受付で一度だけ起動する。
-       & $script:showPrompt '処理中…カードを離さないで下さい'
-       $batStarted=$false
+       # Write and verify history before starting the BAT.
+       & $script:showPrompt '読み取り中です。カードを取り除かないでください。'
+       $historyVerified=$false
        try {
-        & $script:startBat $bat $uid
-        $batStarted=$true
+        & $script:writeAndVerify $uid $entry
+        $historyVerified=$true
        } catch {
-        # BAT起動失敗はログにもカード履歴にも記録しない。
+        Write-AppLog ('履歴書込み・照合失敗: '+$_.Exception.Message) 'ERROR'
         & $script:closePrompt
-        & $script:showPrompt 'フローを起動できませんでした。カードを取ってください。'
+        & $script:showPrompt '読み取りに失敗しました。もう一度タッチしてください。'
        }
-       if($batStarted){
+       if($historyVerified){
         try {
-         & $script:writeAndVerify $uid $entry
+         & $script:startBat $bat $uid
          & $script:closePrompt
          & $script:showAccepted
         } catch {
-         Write-AppLog ('BAT起動後の履歴記録失敗: '+$_.Exception.Message) 'ERROR'
+         Write-AppLog ('BAT起動失敗: '+$_.Exception.Message) 'ERROR'
          & $script:closePrompt
-         & $script:showPrompt "フローは起動しましたが、カード履歴を記録できませんでした。`r`nカードを取ってください。"
+         & $script:showPrompt '読み取りに失敗しました。もう一度タッチしてください。'
         }
        }
        $script:historyMode='WaitRelease';$script:releaseMisses=0
