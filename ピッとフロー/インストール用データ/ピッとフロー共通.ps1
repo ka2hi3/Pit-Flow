@@ -106,7 +106,7 @@ function Get-NdefMessageFromTlv([byte[]]$Data) {
   if($type-eq 0x00){continue}
   if($type-eq 0xFE){break}
   if($i-ge $Data.Length){break}
-  if($Data[$i]-eq 0xFF){if($i+2-ge $Data.Length){break};$len=($Data[$i+1]-shl 8)+$Data[$i+2];$i+=3}else{$len=$Data[$i];$i++}
+  if($Data[$i]-eq 0xFF){if($i+2-ge $Data.Length){break};$len=([int]$Data[$i+1]*256)+[int]$Data[$i+2];$i+=3}else{$len=$Data[$i];$i++}
   if($i+$len-gt $Data.Length){throw 'NDEF TLVが破損しています。'}
   if($type-eq 0x03){if($len-eq 0){return [byte[]]@()};return [byte[]]$Data[$i..($i+$len-1)]}
   $i+=$len
@@ -120,7 +120,7 @@ function ConvertFrom-NdefText([byte[]]$Message) {
   $header=$Message[$i];$i++
   $sr=($header-band 0x10)-ne 0;$il=($header-band 0x08)-ne 0;$tnf=$header-band 0x07
   if($i-ge $Message.Length){break};$typeLen=$Message[$i];$i++
-  if($sr){$payloadLen=$Message[$i];$i++}else{$payloadLen=($Message[$i]-shl 24)+($Message[$i+1]-shl 16)+($Message[$i+2]-shl 8)+$Message[$i+3];$i+=4}
+  if($sr){$payloadLen=$Message[$i];$i++}else{$payloadLen=([long]$Message[$i]*16777216)+([long]$Message[$i+1]*65536)+([long]$Message[$i+2]*256)+[long]$Message[$i+3];$i+=4}
   $idLen=0;if($il){$idLen=$Message[$i];$i++}
   if($i+$typeLen+$idLen+$payloadLen-gt $Message.Length){throw 'NDEFレコードが破損しています。'}
   $type=[Text.Encoding]::ASCII.GetString($Message,$i,$typeLen);$i+=$typeLen+$idLen
@@ -161,17 +161,71 @@ function Get-CardHistory([IntPtr]$Context,[string]$Reader) {
  try {$area=Read-Type2UserArea $con.Card $con.Protocol;ConvertFrom-NdefText (Get-NdefMessageFromTlv $area.Data)}
  finally {[void][PitFlowPcsc.Native]::SCardDisconnect($con.Card,0)}
 }
+# Diagnostic logging is intentionally isolated from the normal application log.
+function Write-CardDiagnostic([string]$Message) {
+  return  # 診断ログ出力を無効化
+ try {
+  $dir=Get-AppPath
+  if(!(Test-Path -LiteralPath $dir)){New-Item -Path $dir -ItemType Directory -Force|Out-Null}
+  Add-Content -LiteralPath (Join-Path $dir 'ピッとフロー_カード診断.log') -Encoding UTF8 -Value ('{0:yyyy-MM-dd HH:mm:ss.fff} {1}' -f (Get-Date),$Message)
+ } catch { try { Write-AppLog ('診断ログ出力失敗: '+$_.Exception.Message) 'ERROR' } catch {} }
+}
+function Get-CardDiagnosticHex([byte[]]$Bytes,[int]$Max=24) {
+ if($null -eq $Bytes -or $Bytes.Length -eq 0){return '(empty)'}
+ $n=[Math]::Min($Bytes.Length,$Max)
+ return (($Bytes[0..($n-1)]|ForEach-Object {$_.ToString('X2')}) -join ' ')
+}
 function Add-CardHistory([IntPtr]$Context,[string]$Reader,[string]$Entry) {
  $con=Connect-NfcCard $Context $Reader
  try {
   $area=Read-Type2UserArea $con.Card $con.Protocol
-  $old='';try{$old=ConvertFrom-NdefText (Get-NdefMessageFromTlv $area.Data)}catch{$old=''}
+  Write-CardDiagnostic ('BEGIN capacity={0} bytes, pages=4..{1}, ccSize={2}, entry={3}' -f $area.Capacity,(3+[int]($area.Capacity/4)),[int]($area.Capacity/8),$Entry)
+  # Empty TLV is a legitimate blank tag; malformed NDEF must not be silently cleared.
+  $oldMessage=[byte[]]@(Get-NdefMessageFromTlv $area.Data)
+  $old=ConvertFrom-NdefText $oldMessage
+  Write-CardDiagnostic ('READ oldTextChars={0}, oldNdefBytes={1}, head={2}' -f $old.Length,$oldMessage.Length,(Get-CardDiagnosticHex $area.Data))
   $lines=@();if($old){$lines=@($old -split "`r?`n"|Where-Object {$_})};$lines+=,$Entry
+  $removed=0
   while($true){
    $text=$lines-join "`r`n";$msg=ConvertTo-NdefText $text
-   try{$data=Get-NdefTlvBytes $msg $area.Capacity;break}catch{if($lines.Count-le 1){throw};$lines=@($lines[1..($lines.Count-1)])}
+   # Do not catch unrelated errors as capacity failures.
+   $prefixLength=if($msg.Length-lt 255){2}else{4}
+   $required=$prefixLength+$msg.Length+1
+   if($required -le $area.Capacity){$data=Get-NdefTlvBytes $msg $area.Capacity;break}
+   if($lines.Count -le 1){throw ('NDEF領域の容量が不足しています: required={0}, capacity={1}' -f $required,$area.Capacity)}
+   $lines=@($lines[1..($lines.Count-1)]);$removed++
   }
-  Write-Type2UserArea $con.Card $con.Protocol $data
+  Write-CardDiagnostic ('PREPARE kept={0}, removedOldest={1}, messageBytes={2}, requiredBytes={3}, payloadFormat={4}, head={5}' -f $lines.Count,$removed,$msg.Length,$required,$(if(($msg[0] -band 0x10) -ne 0){'short'}else{'long'}),(Get-CardDiagnosticHex $data))
+  # Keep original full-area write behavior, but log the page on every failure.
+  for($offset=0;$offset-lt $data.Length;$offset+=4){
+   $page=4+[int]($offset/4)
+   $pageBytes=[byte[]]$data[$offset..($offset+3)]
+   try {Write-Type2Page $con.Card $con.Protocol $page $pageBytes}
+   catch {
+    Write-CardDiagnostic ('WRITE_FAIL page={0}, offset={1}, bytes={2}, error={3}' -f $page,$offset,(Get-CardDiagnosticHex $pageBytes),$_.Exception.Message)
+    throw
+   }
+  }
+  Write-CardDiagnostic ('WRITE_OK pages={0}' -f [int]($data.Length/4))
+  $readBack=Read-Type2UserArea $con.Card $con.Protocol
+  $firstMismatch=-1
+  for($i=0;$i-lt $data.Length;$i++){
+   if($data[$i] -ne $readBack.Data[$i]){$firstMismatch=$i;break}
+  }
+  if($firstMismatch -ge 0){
+   Write-CardDiagnostic ('VERIFY_FAIL offset={0}, page={1}, byteInPage={2}, expected={3:X2}, actual={4:X2}, actualHead={5}' -f $firstMismatch,(4+[int][Math]::Floor($firstMismatch/4)),($firstMismatch%4),$data[$firstMismatch],$readBack.Data[$firstMismatch],(Get-CardDiagnosticHex $readBack.Data))
+   throw ('カード履歴のバイト照合失敗: offset={0}, page={1}' -f $firstMismatch,(4+[int][Math]::Floor($firstMismatch/4)))
+  }
+  Write-CardDiagnostic ('VERIFY_BYTES_OK length={0}' -f $data.Length)
+  $actualText=ConvertFrom-NdefText (Get-NdefMessageFromTlv $readBack.Data)
+  if($actualText -cne $text){
+   Write-CardDiagnostic ('VERIFY_TEXT_FAIL expectedChars={0}, actualChars={1}' -f $text.Length,$actualText.Length)
+   throw 'カード履歴の全文照合に失敗しました。'
+  }
+  Write-CardDiagnostic ('END_OK historyLines={0}' -f $lines.Count)
+ } catch {
+  Write-CardDiagnostic ('ABORT error={0}' -f $_.Exception.Message)
+  throw
  } finally {[void][PitFlowPcsc.Native]::SCardDisconnect($con.Card,0)}
 }
 # Clean malformed history only when the user explicitly copies history.
